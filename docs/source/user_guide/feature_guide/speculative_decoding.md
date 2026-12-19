@@ -934,6 +934,30 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
     method and window, draft checkpoint if used, prefix-caching settings,
     state dtypes, and convolution layout.
 
+#### Periodic-Checkpoint ReplaySSM (Qwen3.5 / Qwen3.6 / Qwen4 GDN)
+
+On Ascend Atlas A2/A3, passing `--use-replayssm` **without** speculative decoding
+(`num_speculative_tokens = 0`) activates **Periodic-Checkpoint ReplaySSM** for
+Qwen GDN models (`Qwen3.5`, `Qwen3.6`, `Qwen3Next`, `Qwen4Exp`, `Qwen4Moe`).
+Unlike every-step RecoverSSM (which commits `S` every speculative step),
+Periodic-Checkpoint ReplaySSM defers state checkpoint writes to once every `L`
+steps (default `L = 16`), streaming the `[V, K]` state read-only on `L - 1`
+non-flush steps and flushing via Ascend Cube `torch.bmm` on `1/L` steps.
+
+Optional Ascend settings can be supplied under `additional_config["replayssm_config"]`:
+
+- `buffer_len`: Power-of-two replay window in `[4, 64]` (default `16`).
+- `state_mode`:
+  - `"checkpoint"` (default): BF16/FP32 checkpoint state with periodic Cube flush.
+  - `"int8"`: Compact per-V-row symmetric INT8 state (`1.031 B/elem`, **3.88x** state HBM compression vs FP32) with separable-hash per-row stochastic rounding.
+  - `"decoupled"`: High-precision FP32/BF16/FP16+SR recurrence anchor updated on `1/L` flushes paired with a 1-byte INT8 read-copy for non-flush steps, eliminating cumulative INT8 drift on slow-decay (`alpha_0 >= 0.99`) GDN heads.
+- `spec_circular_ring`: Set `true` with speculative decoding (`buffer_len >= 2 * (K + 1)`) to opt into the circular-ring periodic speculative operator instead of every-step RecoverSSM.
+
+Periodic-Checkpoint ReplaySSM preserves the standard 2-page `(conv_state, ssm_state)`
+paged KV contract and allocates compact active-slot ring buffers (`O(max_num_seqs)`)
+locally inside the operator coordinator, remaining compatible with `FULL_DECODE_ONLY`
+ACLGraphs and Mooncake P/D transfers.
+
 #### Dynamic Speculative Decoding
 
 Add `num_speculative_tokens_per_batch_size` to `speculative_config`.

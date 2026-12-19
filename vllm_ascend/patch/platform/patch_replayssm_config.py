@@ -12,7 +12,12 @@ from vllm_ascend.models.kimi_k3.recoverssm_config import (
     use_request_indexed_kda_recoverssm,
     validate_request_indexed_kda_recoverssm,
 )
-from vllm_ascend.models.qwen_gdn_recoverssm import is_gdn_model, validate_qwen_gdn_recoverssm
+from vllm_ascend.models.qwen_gdn_recoverssm import (
+    is_gdn_model,
+    uses_gdn_periodic_replayssm,
+    validate_qwen_gdn_periodic_replayssm,
+    validate_qwen_gdn_recoverssm,
+)
 
 _original_validate = VllmConfig.validate_mamba_cached_kernel
 
@@ -21,6 +26,13 @@ _original_validate = VllmConfig.validate_mamba_cached_kernel
 def validate_mamba_cached_kernel(config):
     if config.cache_config.use_replayssm:
         if is_gdn_model(config):
+            if uses_gdn_periodic_replayssm(config):
+                validate_qwen_gdn_periodic_replayssm(config)
+                # Periodic-checkpoint ReplaySSM retains the standard 2-page
+                # (conv, ssm) paged cache contract and keeps ring/INT8 scratch
+                # local to the operator coordinator.
+                config.cache_config.use_kda_recoverssm = False
+                return config
             validate_qwen_gdn_recoverssm(config)
             # Upstream's historical name selects the generic RecoverSSMState
             # lifecycle as well as single-slot metadata, not a particular kernel.

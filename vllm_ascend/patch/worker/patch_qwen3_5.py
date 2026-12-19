@@ -45,6 +45,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     _uses_gdn_recoverssm,
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
+    uses_gdn_periodic_replayssm,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
 
@@ -441,9 +442,9 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     _gdn_replayssm_unsupported_reason = _GDN_PATCH_TARGET._replayssm_unsupported_reason
 
     def _ascend_gdn_replayssm_unsupported_reason(vllm_config: VllmConfig, beta_scale: float = 1.0) -> str | None:
-        # The native ReplaySSM path only supports standard decode. Ascend
-        # uses a separate RecoverSSM kernel for validated speculative config.
-        if beta_scale == 1.0 and _uses_gdn_recoverssm(vllm_config):
+        # Ascend supports both speculative RecoverSSM and periodic-checkpoint
+        # ReplaySSM for validated Qwen GDN configurations.
+        if beta_scale == 1.0 and (_uses_gdn_recoverssm(vllm_config) or uses_gdn_periodic_replayssm(vllm_config)):
             return None
         return _gdn_replayssm_unsupported_reason(vllm_config, beta_scale)
 
@@ -453,7 +454,8 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     def _gdn_init_with_packed_weight(self, *args, **kwargs):
         _GDN_ORIGINAL_INIT(self, *args, **kwargs)
         self.use_gdn_recoverssm = _uses_gdn_recoverssm(self.vllm_config)
-        if self.use_gdn_recoverssm:
+        self.use_gdn_periodic_replayssm = uses_gdn_periodic_replayssm(self.vllm_config)
+        if self.use_gdn_recoverssm or self.use_gdn_periodic_replayssm:
             self.use_replayssm = False
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
