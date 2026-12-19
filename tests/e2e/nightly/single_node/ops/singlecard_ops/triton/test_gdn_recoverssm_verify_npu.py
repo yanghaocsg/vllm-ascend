@@ -143,14 +143,26 @@ def test_verify_configured_window_dispatch(
     starts = torch.tensor(offsets, dtype=torch.int32, device=npu)
     indices = torch.tensor(pages, dtype=torch.int32, device=npu)
     inputs = model_inputs(npu, offsets[-1], hk, hv, key, value)
-    name = "_gdn_recoverssm_verify_kernel"
-    launches = trace_launches(monkeypatch, gdn, name)
+    ordinary = "_gdn_recoverssm_verify_kernel"
+    algebraic_a3 = "_gdn_recoverssm_verify_algebraic_a3_kernel"
+    launches = trace_launches(monkeypatch, gdn, ordinary, algebraic_a3)
     golden, _, _ = cpu_reference(inputs, state, offsets, pages)
     actual = verify(inputs, layer, starts, indices, spec_query_len)
     check_accuracy(actual, golden, record_property, "dispatch_verify")
 
     [(selected, grid, args)] = launches
-    assert selected == name
-    value_tile = 128 if gdn.is_950() and batch * hv >= 96 else 64
-    assert args["BV"] == min(1 << (value - 1).bit_length(), value_tile)
-    assert grid == (math.ceil(value / args["BV"]), hv, batch)
+    expect_algebraic_a3 = (
+        not gdn.is_950()
+        and key == 128
+        and value == 128
+        and spec_query_len <= gdn.RECOVERSSM_A3_ALGEBRAIC_MAX_WINDOW
+        and batch * hv >= gdn.RECOVERSSM_A3_ALGEBRAIC_MIN_PROGRAMS
+    )
+    if expect_algebraic_a3:
+        assert selected == algebraic_a3
+        assert grid[0] <= batch * hv
+    else:
+        assert selected == ordinary
+        value_tile = 128 if gdn.is_950() and batch * hv >= 96 else 64
+        assert args["BV"] == min(1 << (value - 1).bit_length(), value_tile)
+        assert grid == (math.ceil(value / args["BV"]), hv, batch)

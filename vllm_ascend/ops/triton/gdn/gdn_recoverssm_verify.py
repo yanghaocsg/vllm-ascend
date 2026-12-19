@@ -6,10 +6,176 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 RECOVERSSM_VALUE_TILE = 64
 RECOVERSSM_VALUE_TILE_LARGE = 128
 RECOVERSSM_LARGE_TILE_MIN_PROGRAMS = 96
+RECOVERSSM_A3_ALGEBRAIC_MAX_WINDOW = 8
+RECOVERSSM_A3_ALGEBRAIC_MIN_PROGRAMS = 48
+
+
+def _get_a3_vectorcore_num() -> int:
+    try:
+        init_device_properties_triton()
+        return int(get_vectorcore_num())
+    except Exception:
+        return 48
+
+
+@triton.jit
+def _gdn_recoverssm_verify_algebraic_a3_kernel(
+    A_log_ptr,
+    a_ptr,
+    b_ptr,
+    dt_bias_ptr,
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    state_ptr,
+    replay_ptr,
+    query_start_loc_ptr,
+    state_indices_ptr,
+    out_ptr,
+    null_block_id,
+    scale,
+    softplus_beta,
+    softplus_threshold,
+    rows,
+    stride_a_token: tl.constexpr,
+    stride_a_head: tl.constexpr,
+    stride_b_token: tl.constexpr,
+    stride_b_head: tl.constexpr,
+    stride_q_token: tl.constexpr,
+    stride_q_head: tl.constexpr,
+    stride_k_token: tl.constexpr,
+    stride_k_head: tl.constexpr,
+    stride_v_token: tl.constexpr,
+    stride_v_head: tl.constexpr,
+    state_strides: tl.constexpr,
+    replay_strides: tl.constexpr,
+    stride_out_token: tl.constexpr,
+    stride_out_head: tl.constexpr,
+    stride_query_start_loc: tl.constexpr,
+    stride_state_indices: tl.constexpr,
+    NUM_KEY_HEADS: tl.constexpr,
+    NUM_VALUE_HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    Q_CAP: tl.constexpr,
+    USE_QK_L2NORM: tl.constexpr,
+):
+    """Persistent Pure-AIV BV=128 algebraic verify keeping checkpoint S_0 immutable in UB.
+
+    Instead of mutating a [V, K] state matrix on every speculative token
+    (which forces BV=64 and 4x [V, K] scale+outer-product ops on A3), this
+    kernel keeps S_0 read-only in UB and tracks only the tiny [Q_CAP, V]
+    decayed correction history and [Q_CAP, K] normalized keys, emitting the
+    exact same outputs and FP32 replay records as ``_gdn_recoverssm_verify_kernel``.
+    """
+    stride_state_block: tl.constexpr = state_strides[0]
+    stride_state_head: tl.constexpr = state_strides[1]
+    stride_state_v: tl.constexpr = state_strides[2]
+    stride_state_k: tl.constexpr = state_strides[3]
+    stride_replay_block: tl.constexpr = replay_strides[0]
+    stride_replay_head: tl.constexpr = replay_strides[1]
+    stride_replay_position: tl.constexpr = replay_strides[2]
+    stride_replay_dim: tl.constexpr = replay_strides[3]
+
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    total_tasks = rows * NUM_VALUE_HEADS
+    ratio: tl.constexpr = NUM_VALUE_HEADS // NUM_KEY_HEADS
+
+    offs_k = tl.arange(0, K)
+    offs_v = tl.arange(0, V)
+    offs_q = tl.arange(0, Q_CAP)
+
+    for task_id in range(pid, total_tasks, num_progs):
+        pid_b = task_id // NUM_VALUE_HEADS
+        pid_h = task_id % NUM_VALUE_HEADS
+        key_head = pid_h // ratio
+
+        bos = tl.load(query_start_loc_ptr + pid_b * stride_query_start_loc).to(tl.int64)
+        eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(tl.int64)
+        query_len = eos - bos
+        if query_len > 0:
+            state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
+            if state_idx <= null_block_id:
+                for token_offset in range(query_len):
+                    tl.store(
+                        out_ptr + (bos + token_offset) * stride_out_token + pid_h * stride_out_head + offs_v,
+                        0.0,
+                    )
+            else:
+                # Single full-head [128, 128] burst read of immutable checkpoint S_0.
+                state_ptrs = (
+                    state_ptr
+                    + state_idx * stride_state_block
+                    + pid_h * stride_state_head
+                    + offs_v[:, None] * stride_state_v
+                    + offs_k[None, :] * stride_state_k
+                )
+                s0 = tl.load(state_ptrs).to(tl.float32)
+
+                neg_A = -tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
+                dt_bias = tl.load(dt_bias_ptr + pid_h).to(tl.float32)
+                q_start = q_ptr + bos * stride_q_token + key_head * stride_q_head + offs_k
+                k_start = k_ptr + bos * stride_k_token + key_head * stride_k_head + offs_k
+
+                cum_decay = 1.0
+                hist_u = tl.zeros([Q_CAP, V], dtype=tl.float32)
+                hist_k = tl.zeros([Q_CAP, K], dtype=tl.float32)
+
+                for token_offset in range(query_len):
+                    token = bos + token_offset
+                    q = tl.load(q_start + token_offset * stride_q_token).to(tl.float32)
+                    k = tl.load(k_start + token_offset * stride_k_token).to(tl.float32)
+                    v = tl.load(v_ptr + token * stride_v_token + pid_h * stride_v_head + offs_v).to(tl.float32)
+
+                    x = tl.load(a_ptr + token * stride_a_token + pid_h * stride_a_head).to(tl.float32) + dt_bias
+                    softplus_x = tl.where(
+                        softplus_beta * x <= softplus_threshold,
+                        tl.log(1.0 + tl.exp(softplus_beta * x)) / softplus_beta,
+                        x,
+                    )
+                    decay = tl.exp(neg_A * softplus_x)
+                    beta = tl.sigmoid(tl.load(b_ptr + token * stride_b_token + pid_h * stride_b_head).to(tl.float32))
+                    if USE_QK_L2NORM:
+                        q = q * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6)
+                        k = k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)
+                    q = q * scale
+
+                    # Advance scalar decay and tiny [Q_CAP, V] correction history; S_0 stays untouched!
+                    cum_decay = cum_decay * decay
+                    hist_u = hist_u * decay
+
+                    s0_k = tl.sum(s0 * k[None, :], axis=1)
+                    s0_q = tl.sum(s0 * q[None, :], axis=1)
+                    prev_mask = offs_q < token_offset
+                    hist_kk = tl.where(prev_mask, tl.sum(hist_k * k[None, :], axis=1), 0.0)
+                    hist_kq = tl.where(prev_mask, tl.sum(hist_k * q[None, :], axis=1), 0.0)
+
+                    decayed_sk = cum_decay * s0_k + tl.sum(hist_u * hist_kk[:, None], axis=0)
+                    correction = (v - decayed_sk) * beta
+                    decayed_sq = cum_decay * s0_q + tl.sum(hist_u * hist_kq[:, None], axis=0)
+                    out = decayed_sq + correction * tl.sum(k * q, axis=0)
+
+                    tl.store(out_ptr + token * stride_out_token + pid_h * stride_out_head + offs_v, out)
+
+                    record_ptr = (
+                        replay_ptr
+                        + state_idx * stride_replay_block
+                        + pid_h * stride_replay_head
+                        + token_offset * stride_replay_position
+                    )
+                    tl.store(record_ptr + offs_v * stride_replay_dim, correction)
+                    tl.store(record_ptr + (V + offs_k) * stride_replay_dim, k)
+                    tl.store(record_ptr + (V + K) * stride_replay_dim, decay)
+
+                    slot_mask = (offs_q == token_offset)[:, None]
+                    hist_u = tl.where(slot_mask, correction[None, :], hist_u)
+                    hist_k = tl.where(slot_mask, k[None, :], hist_k)
 
 
 @triton.jit
@@ -263,10 +429,65 @@ def gdn_recoverssm_verify(
     if out.shape != v.shape or out.stride()[2:] != (dv, 1):
         raise ValueError("GDN RecoverSSM output shape or layout is incompatible")
     if rows and tokens:
+        is_a5 = is_950()
+        use_a3_algebraic = (
+            not is_a5
+            and dk == 128
+            and dv == 128
+            and spec_query_len <= RECOVERSSM_A3_ALGEBRAIC_MAX_WINDOW
+            and rows * hv >= RECOVERSSM_A3_ALGEBRAIC_MIN_PROGRAMS
+        )
+        if use_a3_algebraic:
+            q_cap = max(4, triton.next_power_of_2(spec_query_len))
+            num_vcores = _get_a3_vectorcore_num()
+            grid = (min(num_vcores, rows * hv),)
+            _gdn_recoverssm_verify_algebraic_a3_kernel[grid](
+                A_log_ptr=A_log,
+                a_ptr=a,
+                b_ptr=b,
+                dt_bias_ptr=dt_bias,
+                q_ptr=q,
+                k_ptr=k,
+                v_ptr=v,
+                state_ptr=checkpoint_state,
+                replay_ptr=replay_cache,
+                query_start_loc_ptr=query_start_loc,
+                state_indices_ptr=state_indices,
+                out_ptr=out,
+                null_block_id=0,
+                scale=scale,
+                softplus_beta=softplus_beta,
+                softplus_threshold=softplus_threshold,
+                rows=rows,
+                stride_a_token=a.stride(0),
+                stride_a_head=a.stride(1),
+                stride_b_token=b.stride(0),
+                stride_b_head=b.stride(1),
+                stride_q_token=q.stride(1),
+                stride_q_head=q.stride(2),
+                stride_k_token=k.stride(1),
+                stride_k_head=k.stride(2),
+                stride_v_token=v.stride(1),
+                stride_v_head=v.stride(2),
+                state_strides=checkpoint_state.stride(),
+                replay_strides=replay_cache.stride(),
+                stride_out_token=out.stride(1),
+                stride_out_head=out.stride(2),
+                stride_query_start_loc=query_start_loc.stride(0),
+                stride_state_indices=state_indices.stride(0),
+                NUM_KEY_HEADS=hk,
+                NUM_VALUE_HEADS=hv,
+                K=dk,
+                V=dv,
+                Q_CAP=q_cap,
+                USE_QK_L2NORM=use_qk_l2norm_in_kernel,
+                enable_fp_fusion=False,
+            )
+            return out
+
         block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE)
         # Larger A5 tiles reduce repeated K-side loads when the remaining grid
         # still has enough programs to keep the device occupied.
-        is_a5 = is_950()
         if is_a5 and block_v < RECOVERSSM_VALUE_TILE_LARGE and rows * hv >= RECOVERSSM_LARGE_TILE_MIN_PROGRAMS:
             block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE_LARGE)
         grid = (triton.cdiv(dv, block_v), hv, rows)
