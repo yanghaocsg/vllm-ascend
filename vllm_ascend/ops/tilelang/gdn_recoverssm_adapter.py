@@ -344,7 +344,19 @@ def gdn_recoverssm_commit(
             dim_stride=context.conv_shared_dim_stride,
             null_block_id=NULL_BLOCK_ID,
         )
-    # 3. Compose accepted records backwards, then merge the checkpoint.
+    # 3. Periodic-checkpoint ReplaySSM advances the group ring cursor in O(1);
+    #    every-step RecoverSSM composes accepted records and merges checkpoint.
+    if getattr(context, "use_periodic_replayssm", False):
+        from vllm_ascend.attention.gdn_replayssm_state import gdn_replayssm_commit_spec
+
+        gdn_replayssm_commit_spec(
+            getattr(context, "first_layer_prefix", None),
+            reference.checkpoint_base_addr,
+            plan.commit_lens,
+            state_indices,
+            context.spec_query_len,
+        )
+        return
     _triton_commit(
         reference.checkpoint,
         reference.replay,

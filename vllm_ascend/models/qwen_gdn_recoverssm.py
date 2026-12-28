@@ -6,6 +6,7 @@ Keep this module free of worker/operator imports: platform validation runs
 before NPU workers and their custom operators are initialized.
 """
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -60,6 +61,64 @@ def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     spec = vllm_config.speculative_config
     num_spec = spec.num_speculative_tokens if spec is not None else 0
     return vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and (num_spec or 0) > 0
+
+
+def uses_gdn_periodic_replayssm(vllm_config: "VllmConfig") -> bool:
+    """Return whether Qwen GDN uses Unified Periodic-Checkpoint ReplaySSM (V2).
+
+    - Standard decode (``num_spec == 0``) with ``--use-replayssm`` enables
+      Periodic-Checkpoint ReplaySSM automatically (upstream RecoverSSM is
+      speculative-only).
+    - Speculative decode (``num_spec >= 1``) with ``--use-replayssm`` opts into
+      Unified Periodic-Checkpoint ReplaySSM when
+      ``VLLM_ASCEND_GDN_PERIODIC_REPLAYSSM=1`` is set, preserving upstream
+      every-step RecoverSSM by default.
+    """
+    if not (vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config)):
+        return False
+    spec = vllm_config.speculative_config
+    num_spec = (spec.num_speculative_tokens or 0) if spec is not None else 0
+    if num_spec == 0:
+        return True
+    return os.environ.get("VLLM_ASCEND_GDN_PERIODIC_REPLAYSSM", "0") == "1"
+
+
+def validate_qwen_gdn_periodic_replayssm(config: "VllmConfig") -> None:
+    if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
+        raise ValueError("Qwen GDN Periodic ReplaySSM (--use-replayssm) is not supported on Ascend 310P")
+    spec = config.speculative_config
+    num_spec = (spec.num_speculative_tokens or 0) if spec is not None else 0
+    if num_spec < 0 or num_spec > 7:
+        raise ValueError("Qwen GDN Periodic ReplaySSM supports num_speculative_tokens in [0, 7]")
+    cache = config.cache_config
+    if config.mamba_config.enable_stochastic_rounding:
+        raise ValueError("Qwen GDN Periodic ReplaySSM does not support stochastic rounding")
+    if config.model_config.dtype != torch.bfloat16 or cache.mamba_ssm_cache_dtype not in (
+        "auto",
+        "float32",
+        "bfloat16",
+    ):
+        raise ValueError("Qwen GDN Periodic ReplaySSM requires BF16 activations and BF16 or FP32 SSM state")
+    if cache.mamba_cache_dtype not in ("auto", "bfloat16"):
+        raise ValueError("Qwen GDN Periodic ReplaySSM requires BF16 convolution state")
+    parallel = config.parallel_config
+    if (
+        parallel.pipeline_parallel_size,
+        parallel.prefill_context_parallel_size,
+        parallel.decode_context_parallel_size,
+    ) != (1, 1, 1):
+        raise ValueError("Qwen GDN Periodic ReplaySSM requires PP=PCP=DCP=1")
+    transfer = config.kv_transfer_config
+    if transfer is not None and transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
+        raise ValueError("Qwen GDN Periodic ReplaySSM KV transfer requires MooncakeConnectorV2 or MooncakePullConnector")
+    hf = config.model_config.hf_text_config
+    if (
+        hf.linear_num_key_heads % parallel.tensor_parallel_size
+        or hf.linear_num_value_heads % parallel.tensor_parallel_size
+    ):
+        raise ValueError("Qwen GDN Periodic ReplaySSM TP size must divide key and value heads")
+    if hf.linear_num_key_heads < 1 or hf.linear_num_value_heads % hf.linear_num_key_heads:
+        raise ValueError("Qwen GDN Periodic ReplaySSM requires integral GQA")
 
 
 def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
