@@ -248,6 +248,9 @@ class GDNRecoverSSMCommitContext:
     _state_commit_cache_address_stride_table: torch.Tensor = field(repr=False)
     # Prepared tensor views only. The operator resolves kernels at execution.
     commit_layout: "CommitDescriptors | None" = field(init=False, repr=False, default=None)
+    # Optional first-layer prefix & periodic ReplaySSM flag for O(1) cursor commit.
+    first_layer_prefix: str | None = field(init=False, repr=False, default=None)
+    use_periodic_replayssm: bool = field(init=False, repr=False, default=False)
 
     @classmethod
     def create(
@@ -272,7 +275,10 @@ class GDNRecoverSSMCommitContext:
             _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(layer_caches),
             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
         )
-        context.commit_layout = gdn_ops.prepare_gdn_commit(context, getattr(layers[0], "vllm_config", None))
+        context.first_layer_prefix = getattr(layers[0], "prefix", None)
+        context.use_periodic_replayssm = bool(getattr(layers[0], "use_gdn_periodic_replayssm", False))
+        if not context.use_periodic_replayssm:
+            context.commit_layout = gdn_ops.prepare_gdn_commit(context, getattr(layers[0], "vllm_config", None))
         return context
 
     def commit(
