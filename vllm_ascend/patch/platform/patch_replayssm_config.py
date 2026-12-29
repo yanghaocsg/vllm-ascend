@@ -12,7 +12,12 @@ from vllm_ascend.models.kimi_k3.recoverssm_config import (
     use_request_indexed_kda_recoverssm,
     validate_request_indexed_kda_recoverssm,
 )
-from vllm_ascend.models.qwen_gdn_recoverssm import is_gdn_model, validate_qwen_gdn_recoverssm
+from vllm_ascend.models.qwen_gdn_recoverssm import (
+    is_gdn_model,
+    uses_gdn_periodic_replayssm,
+    validate_qwen_gdn_periodic_replayssm,
+    validate_qwen_gdn_recoverssm,
+)
 
 _original_validate = VllmConfig.validate_mamba_cached_kernel
 
@@ -21,6 +26,15 @@ _original_validate = VllmConfig.validate_mamba_cached_kernel
 def validate_mamba_cached_kernel(config):
     if config.cache_config.use_replayssm:
         if is_gdn_model(config):
+            if uses_gdn_periodic_replayssm(config):
+                validate_qwen_gdn_periodic_replayssm(config)
+                spec = config.speculative_config
+                num_spec = (spec.num_speculative_tokens or 0) if spec is not None else 0
+                # Standard decode keeps the 2-page (conv, ssm) paged cache contract;
+                # speculative decode reuses single-slot checkpoint + conv compaction
+                # with O(1) operator-owned ring cursor commit.
+                config.cache_config.use_kda_recoverssm = num_spec > 0
+                return config
             validate_qwen_gdn_recoverssm(config)
             # Upstream's historical name selects the generic RecoverSSMState
             # lifecycle as well as single-slot metadata, not a particular kernel.

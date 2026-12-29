@@ -143,6 +143,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        self._replayssm_mamba_groups: list[tuple[int, str]] = []
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
         if kv_cache_config.hisparse_host_num_blocks is not None:
@@ -152,6 +153,27 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 if isinstance(layer.kv_cache, torch.Tensor):
                     layer.bind_kv_cache(layer.kv_cache)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        from vllm_ascend.models.qwen_gdn_recoverssm import uses_gdn_periodic_replayssm
+
+        if uses_gdn_periodic_replayssm(self.vllm_config):
+            mamba_group_ids, _ = self._get_mamba_group_info(kv_cache_config)
+            self._replayssm_mamba_groups = [
+                (kv_gid, kv_cache_config.kv_cache_groups[kv_gid].layer_names[0])
+                for kv_gid in mamba_group_ids
+            ]
+
+    def add_request(self, req_index: int, new_req_data: Any) -> None:
+        super().add_request(req_index, new_req_data)
+        if not self._replayssm_mamba_groups:
+            return
+        block_ids_all = getattr(new_req_data, "block_ids", None)
+        if not block_ids_all:
+            return
+        from vllm_ascend.attention.gdn_replayssm_state import gdn_replayssm_reset_slots_by_prefix
+
+        for kv_gid, first_layer in self._replayssm_mamba_groups:
+            if kv_gid < len(block_ids_all):
+                gdn_replayssm_reset_slots_by_prefix(first_layer, block_ids_all[kv_gid])
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
