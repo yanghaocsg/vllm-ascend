@@ -961,6 +961,60 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
     method and window, draft checkpoint if used, prefix-caching settings,
     state dtypes, and convolution layout.
 
+##### Periodic-Checkpoint ReplaySSM (GDN on Ascend A3)
+
+For Gated DeltaNet (GDN) models (Qwen3.5, Qwen3.6, Qwen3-Next, and Qwen4) on
+Ascend Atlas A3, Periodic-Checkpoint ReplaySSM uses the Ascend C
+`RecurrentGatedDeltaRuleFastRing` (V2) operator with a 2-bank ping-pong ring
+buffer (`L = 16` by default) to amortize full `[HV, V, K]` checkpoint writebacks
+across both standard decoding (`Q = 1`) and speculative decoding (`Q >= 2`):
+
+- **Standard decoding (`num_speculative_tokens = 0`)**: Enabled automatically
+  when `--use-replayssm` is passed. Keeps the standard 2-page `(conv, ssm)`
+  paged cache layout and cuts full-state HBM writebacks by 15x.
+- **Speculative decoding (`num_speculative_tokens` in `[1, 7]`)**: Opt in by
+  setting `VLLM_ASCEND_GDN_PERIODIC_REPLAYSSM=1` together with
+  `--use-replayssm`. Preserves single-slot checkpoint memory savings while
+  replacing per-step full-state commits with an `O(1)` device-side ring cursor
+  advance inside ACLGraph.
+
+**Standard decoding (Q=1)**
+
+```shell
+vllm serve /path/to/Qwen4-35B-A3B-w4a8 \
+  --quantization ascend \
+  --dtype bfloat16 \
+  --mamba-ssm-cache-dtype float32 \
+  --use-replayssm
+```
+
+**Speculative decoding (MTP3, Q=4)**
+
+```shell
+VLLM_ASCEND_GDN_PERIODIC_REPLAYSSM=1 \
+vllm serve /path/to/Qwen4-35B-A3B-w4a8-mtp \
+  --quantization ascend \
+  --dtype bfloat16 \
+  --mamba-ssm-cache-dtype float32 \
+  --use-replayssm \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+```
+
+**Optional environment variables and constraints**
+
+- `VLLM_ASCEND_GDN_PERIODIC_REPLAYSSM` (default `0`): Set to `1` to enable
+  periodic-checkpoint ring verification and `O(1)` commit for GDN speculative
+  decoding (`num_spec >= 1`). Standard decoding (`num_spec == 0`) enables this
+  path automatically whenever `--use-replayssm` is set.
+- `VLLM_ASCEND_GDN_REPLAYSSM_RING_WINDOW` (default `16`): Power-of-two ring
+  window `L` per bank (`>= 4`).
+- `VLLM_ASCEND_GDN_REPLAYSSM_COMPACT_SLOTS` (default `320`): Maximum compact
+  ring buffer slots per KV cache group (`O(max_num_seqs)`).
+- Supported scope: Ascend Atlas A3 (`Ascend910_93`), BF16 activations, FP32 or
+  BF16 SSM state, `PP=PCP=DCP=1`, stochastic rounding disabled, and
+  `MooncakeConnectorV2` / `MooncakePullConnector` for disaggregated P/D
+  serving (with automatic cursor reset on newly admitted decode requests).
+
 #### Dynamic Speculative Decoding
 
 Add `num_speculative_tokens_per_batch_size` to `speculative_config`.
