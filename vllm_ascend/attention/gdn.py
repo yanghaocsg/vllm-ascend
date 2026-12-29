@@ -43,6 +43,11 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
+from vllm_ascend.attention.gdn_fused_replayssm_state import (
+    gdn_fused_replayssm_flush_slots,
+    gdn_fused_replayssm_on_prefill,
+    gdn_fused_replayssm_run_verify,
+)
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
@@ -548,7 +553,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.conv_kernel_size,
             self.num_spec,
         )
-        if getattr(self, "use_gdn_recoverssm", False):
+        if getattr(self, "use_gdn_recoverssm", False) and not getattr(self, "use_gdn_fused_replayssm", False):
             return (
                 *shapes,
                 (self.num_v_heads // self.tp_size, self.num_spec + 1, self.head_v_dim + self.head_k_dim + 1),
@@ -557,7 +562,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         dtypes = GatedDeltaNetAttention.get_state_dtype(self)
-        return (*dtypes, torch.float32) if getattr(self, "use_gdn_recoverssm", False) else dtypes
+        return (
+            (*dtypes, torch.float32)
+            if (getattr(self, "use_gdn_recoverssm", False) and not getattr(self, "use_gdn_fused_replayssm", False))
+            else dtypes
+        )
 
     def _warmup_prefill_kernels(self, qkv_or_qkvz: torch.Tensor, v_dim: int) -> None:
         return
@@ -810,7 +819,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Select the input layout before splitting QKV. The original Triton
         # path keeps contiguous heads and a separate output buffer.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
-        use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
+        use_fused_replayssm = use_recoverssm and getattr(self, "use_gdn_fused_replayssm", False)
+        use_tilelang = (
+            use_recoverssm
+            and not use_fused_replayssm
+            and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
+        )
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
         fuse_recurrent = (
@@ -1010,7 +1024,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent or use_tilelang,
+                allow_strided=fuse_recurrent or use_tilelang or use_fused_replayssm,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -1092,7 +1106,26 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2.1: Process the multi-query part
         verify_out: torch.Tensor | None = None
         if has_spec_decode:
-            if use_recoverssm:
+            if use_fused_replayssm:
+                assert a_spec is not None
+                assert b_spec is not None
+                assert value_spec is not None
+                num_spec_rows = spec_causal_conv1d_meta.query_start_loc.shape[0] - 1
+                core_attn_out_spec = gdn_fused_replayssm_run_verify(
+                    self,
+                    self.A_log,
+                    a_spec,
+                    b_spec,
+                    self.dt_bias,
+                    query_spec,
+                    key_spec,
+                    value_spec,
+                    checkpoint_state=ssm_state,
+                    query_start_loc=spec_causal_conv1d_meta.query_start_loc,
+                    state_indices=spec_state_indices_tensor[:num_spec_rows, 0],
+                    spec_query_len=self.num_spec + 1,
+                )
+            elif use_recoverssm:
                 assert a_spec is not None
                 assert b_spec is not None
                 assert value_spec is not None
@@ -1207,6 +1240,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert prefill_has_initial_state is not None
             assert a_non_spec is not None
             assert b_non_spec is not None
+            if getattr(self, "use_gdn_fused_replayssm", False) and bool(prefill_has_initial_state.any()):
+                gdn_fused_replayssm_flush_slots(self, ssm_state, prefill_state_indices)
             if split_non_spec:
                 if not split_conv:
                     query_non_spec = query_non_spec[:, num_decode_tokens:]
@@ -1357,12 +1392,23 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     scatter_ssm_states_(ssm_state, prefill_state_indices, final_state)
                 else:
                     ssm_state[prefill_state_indices] = final_state
+            if getattr(self, "use_gdn_fused_replayssm", False):
+                gdn_fused_replayssm_on_prefill(self, ssm_state, prefill_state_indices)
             if split_non_spec:
                 core_attn_out_non_spec = torch.cat(
                     [core_attn_out_decode, core_attn_out_non_spec],
                     dim=1,
                 )
         elif attn_metadata.num_decodes > 0:
+            if getattr(self, "use_gdn_fused_replayssm", False):
+                gdn_fused_replayssm_flush_slots(
+                    self,
+                    ssm_state,
+                    _flatten_recurrent_state_indices(
+                        non_spec_state_indices_tensor,
+                        num_decode_tokens,
+                    ),
+                )
             actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
             if not fuse_recurrent:
                 query_non_spec = l2norm_fwd(query_non_spec)
