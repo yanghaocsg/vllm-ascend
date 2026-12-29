@@ -1,0 +1,14 @@
+pr: 28547
+entries:
+  - category: performance
+    hardware: [A3]
+    text: >-
+      Added Unified Periodic-Checkpoint ReplaySSM (Ascend C FastRing V2) for
+      Gated DeltaNet (GDN) models on Ascend Atlas A3, supporting both standard
+      decoding (`--use-replayssm`, `Q=1`) and speculative decoding
+      (`--use-replayssm` with `VLLM_ASCEND_GDN_PERIODIC_REPLAYSSM=1`, `Q>=2`)
+      with ACLGraph-safe `O(1)` cursor commits and Mooncake P/D slot-reset
+      support. On Qwen4-35B-A3B-W4A8-MTP (40L / 30 GDN, Atlas A3 TP=1), 30-layer
+      operator latency improved up to 1.75x in normal decoding and 2.12x-2.30x
+      over RecoverSSM in MTP3 while reducing end-to-end 40L decode latency by
+      +5.6%-+14.8% with full 128K GPQA Diamond accuracy parity.
