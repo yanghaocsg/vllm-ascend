@@ -127,8 +127,6 @@ calls shared normalization, activation and attention-gate operators directly.
 | [fused_gdn_gating.py](fused_gdn_gating.py) | Model/attention primitive or shared utility |
 | [gdn/gdn_recoverssm_commit.py](gdn/gdn_recoverssm_commit.py) | GDN RecoverSSM commit. [Operator documentation](docs/gdn_recoverssm_commit.md) |
 | [gdn/gdn_recoverssm_verify.py](gdn/gdn_recoverssm_verify.py) | GDN RecoverSSM verify. [Operator documentation](docs/gdn_recoverssm_verify.md) |
-| [gdn/gdn_replayssm_decode.py](gdn/gdn_replayssm_decode.py) | Unified Periodic-Checkpoint ReplaySSM standard decode (`Q=1`). [Operator documentation](docs/gdn_replayssm_unify.md) |
-| [gdn/gdn_replayssm_spec.py](gdn/gdn_replayssm_spec.py) | Unified Periodic-Checkpoint ReplaySSM speculative verify & O(1) commit (`Q>=2`). [Operator documentation](docs/gdn_replayssm_unify.md) |
 | [glm5_next_cann_keypool.py](glm5_next_cann_keypool.py) | Model/attention primitive or shared utility |
 | [pad_rows.py](pad_rows.py) | [Row padding and cropping](docs/pad_rows.md) |
 | [kda/chunk_delta_h.py](kda/chunk_delta_h.py) | KDA computation |
