@@ -392,3 +392,27 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
     assert draft_cfg.cache_config is not cache
     assert not draft_cfg.cache_config.use_replayssm and not draft_cfg.cache_config.use_kda_recoverssm
     assert target_cfg.cache_config is cache and cache.use_replayssm and cache.use_kda_recoverssm
+
+
+def test_gdn_fused_replayssm_options_parsing(monkeypatch):
+    monkeypatch.delenv("VLLM_ASCEND_GDN_FUSED_REPLAYSSM", raising=False)
+    config = make_config()
+
+    config.additional_config = {"replayssm_config": {"fused_modeb": True, "max_compact_slots": 96}}
+    assert helpers["get_gdn_fused_replayssm_options"](config) == {"max_compact_slots": 96, "fused_modeb": True}
+    assert helpers["uses_gdn_fused_replayssm"](config) is True
+
+    # String "false" must not evaluate truthy.
+    config.additional_config = {"replayssm_config": {"fused_modeb": "false"}}
+    assert helpers["get_gdn_fused_replayssm_options"](config) == {"max_compact_slots": None, "fused_modeb": False}
+    assert helpers["uses_gdn_fused_replayssm"](config) is False
+
+    # Typed dataclass/object form is also accepted.
+    config.additional_config = {"replayssm_config": NS(fused_modeb=True, max_compact_slots=32)}
+    assert helpers["get_gdn_fused_replayssm_options"](config) == {"max_compact_slots": 32, "fused_modeb": True}
+    assert helpers["uses_gdn_fused_replayssm"](config) is True
+
+    # Environment variable fallback still enables fused_modeb.
+    config.additional_config = {}
+    monkeypatch.setenv("VLLM_ASCEND_GDN_FUSED_REPLAYSSM", "1")
+    assert helpers["uses_gdn_fused_replayssm"](config) is True
