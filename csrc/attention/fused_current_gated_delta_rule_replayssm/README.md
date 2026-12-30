@@ -1,7 +1,7 @@
 # Fused Current Gated Delta Rule ReplaySSM (`FusedCurrentGatedDeltaRuleReplayssm`)
 
 Ascend C single-kernel Fused Mode B ReplaySSM operator for Gated Delta Network (GDN)
-speculative decoding (MTP) on Ascend 910B (A2) and Ascend 910_93 (A3).
+speculative decoding (MTP) on Ascend 910B (A2), Ascend 910_93 (A3), and Ascend 950 (A5 / DAV_3510).
 
 ## Design Summary
 
@@ -21,7 +21,13 @@ speculative decoding (MTP) on Ascend 910B (A2) and Ascend 910_93 (A3).
   beta sigmoid, FP32/BF16 state, FP32/BF16 `dt_bias`, and full ACLGraph/NPUGraph capture.
 - **Compile-Time Specialized Fast Path (`TilingKey 2/3`)**: Specializes the standard
   `dk=128` fused GDN path with batched 3-barrier Super-Gram + L2Norm, fitting the hot
-  kernel inside the 32 KiB L1 I-Cache (`~30.5 KiB`).
+  kernel inside the 32 KiB L1 I-Cache (`~30.5 KiB` on A3).
+- **Ascend 950 (A5 / `DAV_3510`) SIMD-RegBase Fast Path (`op_kernel/arch35/`)**:
+  Guarded under `#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)` with zero impact
+  on A2/A3 (`arch22`). Uses compile-time specialized `FusedPrevCommit128Body<1..4>`
+  (2-row unrolled, zero-WAR), unified single-pass `BatchProjectKQ128Impl<1..4>`,
+  single-VF `PreprocessQKAndGram128VF`, and `noinline` cold-path isolation to fit hot
+  `tk_2`/`tk_3` `.text` within `< 27 KiB` (`< 32 KiB` L1 I-Cache).
 
 ## PyTorch Operator
 

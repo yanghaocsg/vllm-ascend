@@ -13,6 +13,9 @@
 
 #include "kernel_operator.h"
 #include "../fused_current_gated_delta_rule_replayssm_tiling_data.h"
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#include "../arch35/fused_current_gated_delta_rule_replayssm_arch35_regbase.h"
+#endif
 
 namespace FusedCurrentGatedDeltaRuleReplayssm {
 
@@ -572,11 +575,8 @@ private:
         }
     }
 
-    __aicore__ inline void EnsureMetaLoaded(uint32_t batchIdx)
+    __aicore__ __attribute__((noinline)) void ReloadMetaChunk(uint32_t batchIdx)
     {
-        if (metaLoaded_ && batchIdx >= metaChunkStart_ && batchIdx < metaChunkStart_ + FUSED_META_CHUNK) {
-            return;
-        }
         if (metaLoaded_) {
             SetFlag<HardEvent::S_MTE2>(evtMetaSMte2_);
             WaitFlag<HardEvent::S_MTE2>(evtMetaSMte2_);
@@ -594,6 +594,14 @@ private:
         SetFlag<HardEvent::MTE2_S>(evtMetaMte2S_);
         WaitFlag<HardEvent::MTE2_S>(evtMetaMte2S_);
         metaLoaded_ = true;
+    }
+
+    __aicore__ inline void EnsureMetaLoaded(uint32_t batchIdx)
+    {
+        if (metaLoaded_ && batchIdx >= metaChunkStart_ && batchIdx < metaChunkStart_ + FUSED_META_CHUNK) {
+            return;
+        }
+        ReloadMetaChunk(batchIdx);
     }
 
     __aicore__ inline int32_t GetSeqLen(uint32_t batchIdx)
@@ -955,6 +963,11 @@ private:
     __aicore__ inline void MatVecDot(const LocalTensor<float> &mat, const LocalTensor<float> &vec,
                                      const LocalTensor<float> &dst, uint32_t rows)
     {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        Arch35RegBase::MatVecDotGeneralVF(mat, vec, dst, rows, FAST_GDN_FUSED ? 128U : alignK_);
+        PipeBarrier<PIPE_V>();
+        return;
+#else
         if constexpr (FAST_GDN_FUSED) {
             constexpr uint32_t ak = 128U;
             constexpr uint8_t kBlocks = static_cast<uint8_t>(ak / FP32_PER_BLOCK);
@@ -1030,6 +1043,7 @@ private:
                 }
             }
         }
+#endif
     }
 
     __aicore__ inline void MatVecMul(const LocalTensor<float> &mat, const LocalTensor<float> &vec,
@@ -1201,7 +1215,11 @@ private:
         }
     }
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+    __aicore__ __attribute__((noinline)) void PrefetchTask(const FusedTaskDesc &d, uint32_t p)
+#else
     __aicore__ inline void PrefetchTask(const FusedTaskDesc &d, uint32_t p)
+#endif
     {
         const uint32_t rk = FAST_GDN_FUSED ? 128U : realK_;
         const uint32_t ak = FAST_GDN_FUSED ? 128U : alignK_;
@@ -1358,7 +1376,203 @@ private:
         }
     }
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+    __aicore__ inline void ComputeTaskArch35Fast(const FusedTaskDesc &d, uint32_t p)
+    {
+        constexpr uint32_t rk = 128U;
+        const uint32_t alignCurV = CeilU32(d.curV, BF16_PER_BLOCK) * BF16_PER_BLOCK;
+        const uint64_t stateOffset = d.slot * stateStride0_ + static_cast<uint64_t>(d.headIdx) * stateStride1_ +
+                                     static_cast<uint64_t>(d.vStart) * rk;
+
+        WaitFlag<HardEvent::MTE2_V>(evtMte2V_[p]);
+        if (slotHasMte2S_[p]) {
+            WaitFlag<HardEvent::MTE2_S>(evtMte2S_[p]);
+            slotHasMte2S_[p] = false;
+        }
+        PipeBarrier<PIPE_V>();
+
+        LocalTensor<float> workState;
+        if constexpr (STATE_FP32) {
+            workState = stateFp32Slot_[p];
+        } else {
+            workState = stateFp32WorkUb_;
+        }
+
+        // ==================== Stage 1: Cast prev inputs + preprocess cur inputs ====================
+        // Store prevU32 in workMatUb_ (disjoint from vUb_) so cur preprocess runs BEFORE FusedPrevCommit128VF,
+        // hiding the V_S scalar readback of beta/alpha/Gram completely behind Phase 1's state matrix FMA!
+        float alphaTotal = 1.0f;
+        if (d.prevAcc > 0U) {
+            float scalarAlpha[FUSED_TOKEN_CHUNK];
+            for (uint32_t s = 0U; s < d.prevAcc; ++s) {
+                scalarAlpha[s] = prevDecInSlot_[p].GetValue(s);
+            }
+            SetFlag<HardEvent::S_MTE2>(evtSMte2_[p]);
+            slotHasPendingS_[p] = true;
+            float suf[FUSED_TOKEN_CHUNK];
+            suf[d.prevAcc - 1U] = 1.0f;
+            for (int32_t s = static_cast<int32_t>(d.prevAcc) - 2; s >= 0; --s) {
+                suf[s] = suf[s + 1] * scalarAlpha[s + 1];
+            }
+            alphaTotal = suf[0] * scalarAlpha[0];
+
+            Arch35RegBase::CastPrevInputs128VF(workMatUb_, prevKUb_, prevUInSlot_[p], prevKInSlot_[p], suf, d.prevAcc,
+                                               d.curV, alignCurV, d.loadK);
+        }
+
+        const uint32_t curTok = d.curSeq;
+        if (curTok > 0U) {
+            const float negA = aLogUb_.GetValue(d.headIdx);
+            const float dtBias = dtBiasUb_.GetValue(d.headIdx);
+            Arch35RegBase::PreprocessBetaGateV128VF(vUb_, betaUb_, aUb_, vInSlot_[p], betaInSlot_[p], aInSlot_[p], negA,
+                                                    dtBias, curTok, d.curV, alignCurV);
+            if (d.loadK) {
+                Arch35RegBase::PreprocessQKAndGram128VF(qUb_, kUb_, kkDotUb_, kqDotUb_, qInSlot_[p], kInSlot_[p],
+                                                        scale_, curTok);
+            }
+            SetFlag<HardEvent::V_S>(evtVS_);
+        }
+        PipeBarrier<PIPE_V>();
+
+        // ==================== Stage 2: Phase 1 Commit (overlapped with Stage 1 V_S!) ====================
+        if (d.prevAcc > 0U) {
+            Arch35RegBase::FusedPrevCommit128VF<STATE_FP32>(workState, stateIoSlot_[p], workMatUb_, prevKUb_, alphaTotal,
+                                                            d.prevAcc, d.curV, alignCurV);
+
+            DataCopyExtParams outParams{static_cast<uint16_t>(d.curV), static_cast<uint32_t>(rk * sizeof(StateType)),
+                                        0, 0, 0};
+            SetFlag<HardEvent::V_MTE3>(evtStateVMte3_);
+            WaitFlag<HardEvent::V_MTE3>(evtStateVMte3_);
+            if constexpr (STATE_FP32) {
+                DataCopyPad(stateOutGm_[stateOffset], stateFp32Slot_[p], outParams);
+            } else {
+                DataCopyPad(stateOutGm_[stateOffset], stateIoSlot_[p], outParams);
+            }
+            SetFlag<HardEvent::MTE3_MTE2>(evtMte3Mte2_[p]);
+            slotHasPendingStateMte3_[p] = true;
+            PipeBarrier<PIPE_V>();
+        }
+
+        if (curTok == 0U) {
+            SetFlag<HardEvent::V_MTE2>(evtVMte2_[p]);
+            slotHasPendingV_[p] = true;
+            return;
+        }
+
+        // ==================== Stage 3: Phase 2 Fused Single-Pass K+Q Projection + 1D Replay ====================
+        const uint32_t storeTok = MinU32(curTok, windowLen_);
+        LocalTensor<float> projAllUb = workMatUb_;
+        if constexpr (STATE_FP32) {
+            Arch35RegBase::BatchProjectKQ128VF<true>(workState, stateIoSlot_[p], kUb_, qUb_, projAllUb, attnChunkUb_,
+                                                     curTok, d.curV, alignCurV);
+        } else if (d.prevAcc > 0U) {
+            Arch35RegBase::BatchProjectKQ128VF<true>(workState, stateIoSlot_[p], kUb_, qUb_, projAllUb, attnChunkUb_,
+                                                     curTok, d.curV, alignCurV);
+        } else {
+            Arch35RegBase::BatchProjectKQ128VF<false>(workState, stateIoSlot_[p], kUb_, qUb_, projAllUb, attnChunkUb_,
+                                                      curTok, d.curV, alignCurV);
+        }
+        // Release slot p for MTE2 prefetch EARLY — Verify1DReplay does not touch any slot p buffer!
+        SetFlag<HardEvent::V_MTE2>(evtVMte2_[p]);
+        slotHasPendingV_[p] = true;
+
+        // Scalar readback of betaVals, alphaVals, and Gram dots runs while BatchProject executes on PIPE_V!
+        WaitFlag<HardEvent::V_S>(evtVS_);
+        float betaVals[FUSED_TOKEN_CHUNK];
+        float alphaVals[FUSED_TOKEN_CHUNK];
+        for (uint32_t t = 0U; t < curTok; ++t) {
+            betaVals[t] = betaUb_.GetValue(t * BF16_PER_BLOCK);
+            alphaVals[t] = aUb_.GetValue(t * BF16_PER_BLOCK);
+        }
+        if (d.loadK) {
+            for (uint32_t t = 0U; t < curTok; ++t) {
+                for (uint32_t j = 0U; j < t; ++j) {
+                    cachedKkDot_[t][j] = kkDotUb_.GetValue(t * FP32_PER_BLOCK + j);
+                }
+                for (uint32_t j = 0U; j <= t; ++j) {
+                    cachedKqDot_[t][j] = kqDotUb_.GetValue(t * FP32_PER_BLOCK + j);
+                }
+            }
+        }
+        SetFlag<HardEvent::S_V>(evtSV_);
+        WaitFlag<HardEvent::S_V>(evtSV_);
+
+        float prefixP[FUSED_TOKEN_CHUNK];
+        float decayPair[FUSED_TOKEN_CHUNK][FUSED_TOKEN_CHUNK];
+        for (uint32_t t = 0U; t < curTok; ++t) {
+            prefixP[t] = (t == 0U) ? alphaVals[0] : (prefixP[t - 1U] * alphaVals[t]);
+            decayPair[t][t] = 1.0f;
+            for (int32_t j = static_cast<int32_t>(t) - 1; j >= 0; --j) {
+                decayPair[j][t] = decayPair[j + 1][t] * alphaVals[j + 1];
+            }
+        }
+        PipeBarrier<PIPE_V>();
+
+        WaitPendingSmallOutMte3();
+        Arch35RegBase::Verify1DReplayAndPack128VF(vUb_, projAllUb, attnChunkUb_, outBufUb_, dOutBufUb_, kUb_, kOutUb_,
+                                                  decOutUb_, betaVals, alphaVals, prefixP, decayPair, cachedKkDot_,
+                                                  cachedKqDot_, curTok, storeTok, d.curV, alignCurV, d.writeK,
+                                                  d.writeDecay);
+
+        // One batched MTE3 burst for out, d_window, k_window, decay_window.
+        SetFlag<HardEvent::V_MTE3>(evtSmallOutVMte3_);
+        WaitFlag<HardEvent::V_MTE3>(evtSmallOutVMte3_);
+
+        const uint64_t outBase = (static_cast<uint64_t>(d.seq0) * NV_ + d.headIdx) * realV_ + d.vStart;
+        DataCopyExtParams outParams{
+            static_cast<uint16_t>(curTok), static_cast<uint32_t>(static_cast<uint64_t>(d.curV) * sizeof(bfloat16_t)),
+            static_cast<uint32_t>((alignCurV - d.curV) / BF16_PER_BLOCK),
+            static_cast<uint32_t>((static_cast<uint64_t>(NV_) * realV_ - d.curV) * sizeof(bfloat16_t)), 0};
+        DataCopyPad(outGm_[outBase], outBufUb_, outParams);
+
+        if (storeTok > 0U) {
+            const uint64_t dCurBankBase = ((d.bufSlot * 2ULL + d.cBank) * NV_ + d.headIdx) * windowLen_;
+            const uint64_t ruBase = dCurBankBase * realV_ + d.vStart;
+            DataCopyExtParams ruParams{static_cast<uint16_t>(storeTok),
+                                       static_cast<uint32_t>(static_cast<uint64_t>(d.curV) * sizeof(half)),
+                                       static_cast<uint32_t>((alignCurV - d.curV) / FP16_PER_BLOCK),
+                                       static_cast<uint32_t>(static_cast<uint64_t>(realV_ - d.curV) * sizeof(half)), 0};
+            DataCopyPad(dWindowOutGm_[ruBase], dOutBufUb_, ruParams);
+
+            if (d.writeK) {
+                const uint64_t rkBase = (((d.bufSlot * 2ULL + d.cBank) * NK_ + d.kHeadIdx) * windowLen_) * rk;
+                DataCopyExtParams rkParams{static_cast<uint16_t>(storeTok), static_cast<uint32_t>(rk * sizeof(half)), 0,
+                                           0, 0};
+                DataCopyPad(kWindowOutGm_[rkBase], kOutUb_, rkParams);
+            }
+            if (d.writeDecay) {
+                DataCopyExtParams rdParams{static_cast<uint16_t>(storeTok), sizeof(float), 0, 0, 0};
+                DataCopyPad(decayWindowOutGm_[dCurBankBase], decOutUb_, rdParams);
+            }
+        }
+        SetFlag<HardEvent::MTE3_V>(evtSmallOutMte3V_);
+        hasPendingSmallOutMte3_ = true;
+    }
+#endif
+
     __aicore__ inline void ComputeTask(const FusedTaskDesc &d, uint32_t p)
+    {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        if constexpr (FAST_GDN_FUSED) {
+            if (d.prevAcc <= FUSED_TOKEN_CHUNK && d.curSeq <= FUSED_TOKEN_CHUNK) {
+                ComputeTaskArch35Fast(d, p);
+                return;
+            }
+            ComputeTaskArch35MultiChunkFallback(d, p);
+            return;
+        }
+#endif
+        ComputeTaskGeneral(d, p);
+    }
+
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+    __aicore__ __attribute__((noinline)) void ComputeTaskArch35MultiChunkFallback(const FusedTaskDesc &d, uint32_t p)
+    {
+        ComputeTaskGeneral(d, p);
+    }
+#endif
+
+    __aicore__ inline void ComputeTaskGeneral(const FusedTaskDesc &d, uint32_t p)
     {
         const uint32_t rk = FAST_GDN_FUSED ? 128U : realK_;
         const uint32_t ak = FAST_GDN_FUSED ? 128U : alignK_;
