@@ -1201,6 +1201,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if split_non_spec:
             assert g_non_spec is not None
             assert beta_non_spec is not None
+            decode_state_indices = _flatten_recurrent_state_indices(
+                non_spec_state_indices_tensor,
+                num_decode_tokens,
+            )
+            if getattr(self, "use_gdn_fused_replayssm", False):
+                gdn_fused_replayssm_flush_slots(
+                    self,
+                    ssm_state,
+                    decode_state_indices,
+                    tag="non_spec_decode",
+                )
             if split_conv:
                 assert decode_conv_qkv is not None
                 query_decode, key_decode, value_decode = decode_conv_qkv
@@ -1221,10 +1232,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
                 scale=key_decode.shape[-1] ** -0.5,
                 actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
+                ssm_state_indices=decode_state_indices,
                 **recurrent_fusion_kwargs,
             ).unsqueeze(0)
         else:
@@ -1240,8 +1248,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert prefill_has_initial_state is not None
             assert a_non_spec is not None
             assert b_non_spec is not None
-            if getattr(self, "use_gdn_fused_replayssm", False) and bool(prefill_has_initial_state.any()):
-                gdn_fused_replayssm_flush_slots(self, ssm_state, prefill_state_indices)
+            if getattr(self, "use_gdn_fused_replayssm", False):
+                gdn_fused_replayssm_flush_slots(
+                    self,
+                    ssm_state,
+                    prefill_state_indices,
+                    active_mask=prefill_has_initial_state,
+                    tag="resumed_prefill",
+                )
             if split_non_spec:
                 if not split_conv:
                     query_non_spec = query_non_spec[:, num_decode_tokens:]
@@ -1408,6 +1422,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         non_spec_state_indices_tensor,
                         num_decode_tokens,
                     ),
+                    tag="non_spec_decode",
                 )
             actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
             if not fuse_recurrent:
